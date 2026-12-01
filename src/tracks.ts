@@ -833,6 +833,9 @@ export class TrackCatalog {
     return {
       ...(this.cookies?.status() ?? { signedIn: false, invalid: false }),
       ...this.youtubeChecked,
+      ...(this.youtubeRefusedUntil > Date.now()
+        ? { skippingYouTubeUntil: this.youtubeRefusedUntil }
+        : {}),
     };
   }
 
@@ -845,6 +848,9 @@ export class TrackCatalog {
       this.limits.youtubeCookiesFile ?? "data/youtube-cookies.txt",
     );
     await this.cookies.replace(text);
+    // A refusal seen with the old cookies says nothing about the new ones:
+    // the next song tries YouTube again instead of waiting out the pause.
+    this.youtubeRefusedUntil = 0;
   }
 
   /**

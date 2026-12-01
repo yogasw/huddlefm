@@ -51,6 +51,13 @@ export type McpHost = {
     | "tasteSummary"
     | "forgetTaste"
   >;
+  // YouTube's sign-in for yt-dlp, shared by all Huddles.
+  youtube?: {
+    status(): Record<string, unknown>;
+    // Replaces the cookies and tries a download with them at once.
+    setCookies(text: string): Promise<Record<string, unknown>>;
+    check(): Promise<Record<string, unknown>>;
+  };
   // Makes a channel ready for music, inviting who is missing, or says in
   // one line what someone has to do.
   check(channel: string): Promise<{ ok: boolean; [key: string]: unknown }>;
@@ -797,6 +804,75 @@ function text(value: unknown, isError = false) {
   };
 }
 
+// YouTube's sign-in, for whoever runs the server: not tied to one Huddle.
+// The cookies are never returned, only whether they work.
+export const youtubeTools = [
+  {
+    name: "youtube_cookies_status",
+    description:
+      "Whether songs download from YouTube: signed in or not, when the cookies were loaded, the last check and whether YouTube is being skipped for now",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "youtube_cookies_set",
+    description:
+      "Replace the YouTube cookies (a Netscape cookies.txt export) and try a download with them at once; they are used from the next song, no restart. Answers works, refused (expired or signed out) or blocked (YouTube blocks this server whatever the cookies)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cookies: {
+          type: "string",
+          description:
+            "The whole cookies.txt file; only YouTube and Google lines are kept",
+        },
+      },
+      required: ["cookies"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "youtube_cookies_check",
+    description:
+      "Try a YouTube download now with the cookies held, and stop skipping YouTube if it works",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+];
+
+async function callYoutube(
+  name: string,
+  args: Record<string, unknown>,
+  youtube: NonNullable<McpHost["youtube"]>,
+) {
+  try {
+    if (name === "youtube_cookies_status")
+      return text({ ok: true, ...youtube.status() });
+    if (name === "youtube_cookies_check") {
+      const outcome = await youtube.check();
+      return text(outcome, outcome.ok === false);
+    }
+    if (typeof args.cookies !== "string" || !args.cookies.trim())
+      return text({ error: "cookies is required" }, true);
+    const outcome = await youtube.setCookies(args.cookies);
+    return text(outcome, outcome.ok === false);
+  } catch (failure) {
+    return text(
+      {
+        ok: false,
+        error: failure instanceof Error ? failure.message : "Failed",
+      },
+      true,
+    );
+  }
+}
+
 async function answer(rpc: Rpc, host: McpHost) {
   switch (rpc.method) {
     case "initialize":
@@ -814,6 +890,7 @@ async function answer(rpc: Rpc, host: McpHost) {
           joinTool,
           ...mcpTools.map(({ type: _type, ...rest }) => rest),
           ...(host.smart ? smartTools(host.smart.vocabulary()) : []),
+          ...(host.youtube ? youtubeTools : []),
         ],
       });
     case "tools/call":
@@ -842,6 +919,8 @@ async function call(
     const outcome = await host.join(target, threadTs, user);
     return text(outcome, !outcome.ok);
   }
+  if (host.youtube && youtubeTools.some((item) => item.name === params.name))
+    return callYoutube(params.name!, args, host.youtube);
   if (
     host.smart &&
     smartTools(host.smart.vocabulary()).some(

@@ -315,3 +315,66 @@ test("song and strategy tools work without a Huddle thread", async () => {
     active: 1,
   });
 });
+
+test("sets and checks YouTube cookies without echoing them", async () => {
+  const saved: string[] = [];
+  const youtube: NonNullable<McpHost["youtube"]> = {
+    status: () => ({ signedIn: saved.length > 0 }),
+    setCookies: async (text) => {
+      saved.push(text);
+      return { ok: true, verdict: "works" };
+    },
+    check: async () => ({ ok: false, verdict: "blocked", reason: "refused" }),
+  };
+  const ask = async (name: string, args: Record<string, unknown> = {}) => {
+    const response = await mcpResponse(
+      post({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+      host({ youtube }),
+    );
+    const { result } = (await response.json()) as {
+      result: { content: { text: string }[]; isError?: boolean };
+    };
+    return { isError: !!result.isError, text: result.content[0]!.text };
+  };
+  expect((await ask("youtube_cookies_set")).isError).toBe(true);
+  const set = await ask("youtube_cookies_set", { cookies: "secret-line" });
+  expect(set.isError).toBe(false);
+  expect(set.text).not.toContain("secret-line");
+  expect(JSON.parse(set.text).verdict).toBe("works");
+  expect(saved).toEqual(["secret-line"]);
+  expect(JSON.parse((await ask("youtube_cookies_status")).text)).toEqual({
+    ok: true,
+    signedIn: true,
+  });
+  const check = await ask("youtube_cookies_check");
+  expect(check.isError).toBe(true);
+  expect(JSON.parse(check.text).verdict).toBe("blocked");
+});
+
+test("lists YouTube cookie tools only when the host has them", async () => {
+  const names = async (change: Partial<McpHost>) => {
+    const response = await mcpResponse(
+      post({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      host(change),
+    );
+    const { result } = (await response.json()) as {
+      result: { tools: { name: string }[] };
+    };
+    return result.tools.map((tool) => tool.name);
+  };
+  expect(await names({})).not.toContain("youtube_cookies_set");
+  expect(
+    await names({
+      youtube: {
+        status: () => ({}),
+        setCookies: async () => ({}),
+        check: async () => ({}),
+      },
+    }),
+  ).toContain("youtube_cookies_set");
+});

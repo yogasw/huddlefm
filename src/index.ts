@@ -1586,6 +1586,15 @@ const server = Bun.serve({
         actorId: config.mcpUserId ?? [...config.adminUserIds][0],
         version: "1",
         smart,
+        youtube: {
+          status: () => catalog.youtubeCookieStatus(),
+          async setCookies(cookies) {
+            await catalog.replaceYouTubeCookies(cookies);
+            return youtubeCheckOutcome(await catalog.checkYouTubeCookies());
+          },
+          check: async () =>
+            youtubeCheckOutcome(await catalog.checkYouTubeCookies()),
+        },
         session(channel, threadTs) {
           const coordinator = [...runtimes.values()]
             .map((runtime) => runtime.coordinator)
@@ -1860,29 +1869,58 @@ const youtubeCookiesView = {
   ],
 };
 
+// A cookies check as an agent reads it; the reason is trimmed like the
+// one people are told.
+function youtubeCheckOutcome(
+  check: Awaited<ReturnType<typeof catalog.checkYouTubeCookies>>,
+) {
+  log.info(
+    { event: "youtube_cookies_checked", verdict: check.verdict },
+    "YouTube cookies checked",
+  );
+  return {
+    ok: check.ok,
+    verdict: check.verdict,
+    ...(!check.ok && check.reason
+      ? { reason: check.reason.replace(/\s+/g, " ").slice(0, 200) }
+      : {}),
+  };
+}
+
 async function youtubeCookies(interaction: Interaction) {
   if (!config.adminUserIds.has(interaction.userId)) return;
   if (interaction.type !== "view_submission")
-    return void (await slackApp.pushModal(
-      interaction.triggerId,
-      youtubeCookiesView,
-    ));
+    // The settings dialog's metadata names its session, so the result can be
+    // told in that session's thread.
+    return void (await slackApp.pushModal(interaction.triggerId, {
+      ...youtubeCookiesView,
+      private_metadata: interaction.metadata,
+    }));
   const state = interaction.state as Record<
     string,
     Record<string, { files?: { id?: string }[] }>
   >;
   const fileId = state.cookies_file?.file?.files?.[0]?.id;
+  // Told only to the uploader, in the thread of the session whose settings
+  // the upload came from; the result is logged too, for when there is none.
+  const coordinator = coordinatorFor(interaction);
+  const tell = async (text: string) => {
+    if (coordinator) await coordinator.tellPrivately(interaction.userId, text);
+    else
+      log.info(
+        { event: "youtube_cookies_result", text },
+        "YouTube cookies result has no session thread to be told in",
+      );
+  };
   let reply: string;
   try {
     if (!fileId) throw new Error("No file was uploaded");
     await catalog.replaceYouTubeCookies(
       await slackApp.takeUploadedFile(fileId),
     );
-    await slackApp.dm(
-      interaction.userId,
-      "YouTube cookies saved. Checking them with a YouTube download…",
-    );
+    await tell("YouTube cookies saved. Checking them with a YouTube download…");
     const check = await catalog.checkYouTubeCookies();
+    youtubeCheckOutcome(check);
     reply =
       check.verdict === "works"
         ? ":white_check_mark: The cookies work: YouTube downloads from this server again."
@@ -1898,7 +1936,7 @@ async function youtubeCookies(interaction: Interaction) {
     );
     reply = `Couldn't update YouTube cookies: ${safeError(error)}`;
   }
-  await slackApp.dm(interaction.userId, reply);
+  await tell(reply);
 }
 
 // An admin's webhook, from the Admin tab: the form, a test and removal.
