@@ -10411,6 +10411,11 @@ export class Coordinator {
     ];
   }
 
+  /** Tells one person something in this session's thread, only to them. */
+  async tellPrivately(user: string, text: string) {
+    await this.notice(user, text, "info");
+  }
+
   // A notice is told in passing, often partway through a change to the
   // session, so one Slack refuses (ephemerals fail fast) never stops it.
   private async notice(user: string, text: string, kind = "failure") {
