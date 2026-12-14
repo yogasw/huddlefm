@@ -535,6 +535,9 @@ export class Coordinator {
   private contentShares = 0;
   // Slack users connected to the meeting on attendees other than HuddleFM's.
   private attendeeUsers = new Set<string>();
+  // Whether the media process has reported the attendees at all yet. It does
+  // so a little after joining, so until then the account counts as listening.
+  private attendeesKnown = false;
   private timeline: TimelineEvent[] = [];
   // Who last asked for a song, and how many songs have started since.
   private lastRequest?: { userId: string; startedAt: number };
@@ -1471,6 +1474,7 @@ export class Coordinator {
       const userIds: unknown[] = Array.isArray(details?.userIds)
         ? details.userIds
         : [];
+      this.attendeesKnown = true;
       this.attendeeUsers = new Set(
         userIds.filter((id): id is string => typeof id === "string"),
       );
@@ -10509,8 +10513,10 @@ export class Coordinator {
         (id) =>
           id !== this.botUserId &&
           // The account HuddleFM joins as counts while its owner listens on
-          // another device.
-          (id !== this.config.huddleAccountId || this.attendeeUsers.has(id)),
+          // another device, and until we know whether they do.
+          (id !== this.config.huddleAccountId ||
+            !this.attendeesKnown ||
+            this.attendeeUsers.has(id)),
       );
     const graceMs = this.config.aloneGraceMs ?? 0;
     if (alone() && !this.aloneTimer && graceMs && !this.aloneSettled) {

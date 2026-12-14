@@ -3697,11 +3697,32 @@ test("leaves when only the account that joined for it is left", async () => {
     huddleAccountId: "host",
   });
   await result.coordinator.start();
+  result.coordinator.mediaEvent("attendee_users", { userIds: [] });
   await result.coordinator.memberLeft("guest");
   await until(() =>
     result.media.some((value) => (value as { type?: string }).type === "leave"),
   );
   expect(result.media).toContainEqual({ type: "leave" });
+});
+
+test("does not call itself alone before the attendees are reported", async () => {
+  const result = setup(undefined, {
+    aloneMs: 10,
+    idleMs: 100,
+    pausedMs: 100,
+    warningMs: 20,
+    huddleAccountId: "host",
+  });
+  await result.coordinator.start();
+  await result.coordinator.memberLeft("guest");
+  await Bun.sleep(60);
+  expect(result.posted).toHaveLength(1);
+  expect(result.media).not.toContainEqual({ type: "leave" });
+  // Once the report says nobody else listens, it warns and leaves.
+  result.coordinator.mediaEvent("attendee_users", { userIds: [] });
+  await until(() =>
+    result.media.some((value) => (value as { type?: string }).type === "leave"),
+  );
 });
 
 test("stays while the account it joined as listens on another device", async () => {
