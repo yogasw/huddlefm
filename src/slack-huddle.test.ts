@@ -9,7 +9,108 @@ import {
   normalizeJoinResponse,
   normalizeRealtimeEvent,
   roomOwnsThread,
+  sessionAuthHint,
+  verifySlackIdentity,
 } from "./slack-huddle.ts";
+
+const noWait = { sleep: async () => {} };
+const offline = () => {
+  throw Object.assign(new TypeError("getaddrinfo EAI_AGAIN slack.test"), {
+    code: "EAI_AGAIN",
+  });
+};
+const identity = {
+  workspaceUrl: "https://slack.test",
+  xoxp: "xoxp-1",
+  xoxc: "xoxc-1",
+  xoxd: "cookie",
+};
+
+test("waits for the network to verify Slack credentials", async () => {
+  const originalFetch = globalThis.fetch;
+  const outcomes: (() => Response)[] = [
+    offline,
+    offline,
+    () => Response.json({ ok: false }, { status: 503 }),
+    () => new Response("<html>captive portal</html>"),
+  ];
+  let requests = 0;
+  globalThis.fetch = (async () => {
+    requests++;
+    const next = outcomes.shift();
+    return next ? next() : Response.json({ ok: true, user_id: "UBOT" });
+  }) as unknown as typeof fetch;
+  try {
+    await expect(verifySlackIdentity(identity, noWait)).resolves.toBe("UBOT");
+    // Both tokens are checked together, until both answer.
+    expect(outcomes).toEqual([]);
+    expect(requests).toBeGreaterThanOrEqual(6);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("fails at once on Slack credentials Slack rejects", async () => {
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = (async () => {
+    requests++;
+    return Response.json({ ok: false, error: "invalid_auth" });
+  }) as unknown as typeof fetch;
+  try {
+    await expect(verifySlackIdentity(identity, noWait)).rejects.toThrow(
+      "auth.test failed: invalid_auth",
+    );
+    expect(requests).toBe(2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("fails on a rejected token while the other is still rate limited", async () => {
+  const originalFetch = globalThis.fetch;
+  let limited = 0;
+  globalThis.fetch = (async (_input, init) => {
+    const token = (init?.body as URLSearchParams).get("token");
+    if (token !== "xoxp-1")
+      return Response.json({ ok: false, error: "invalid_auth" });
+    // Limited until well after the other token was rejected.
+    return ++limited < 50
+      ? Response.json({ ok: false }, { status: 429 })
+      : Response.json({ ok: true, user_id: "UBOT" });
+  }) as typeof fetch;
+  try {
+    await expect(verifySlackIdentity(identity, noWait)).rejects.toThrow(
+      "auth.test failed: invalid_auth",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("says why Slack refused a device-bound browser cookie", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_input, init) => {
+    const token = (init?.body as URLSearchParams).get("token");
+    return token === "xoxc-1"
+      ? Response.json({ ok: false, error: "dbsc_cookie_invalid" })
+      : Response.json({ ok: true, user_id: "UBOT" });
+  }) as typeof fetch;
+  try {
+    await expect(verifySlackIdentity(identity, noWait)).rejects.toThrow(
+      /auth\.test failed: dbsc_cookie_invalid \(.*Firefox\)/,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("gives a hint only for refusals a new browser session fixes", () => {
+  expect(sessionAuthHint("dbsc_cookie_invalid")).toContain("Firefox");
+  expect(sessionAuthHint("invalid_auth")).toContain("same signed-in browser");
+  expect(sessionAuthHint("ratelimited")).toBeUndefined();
+  expect(sessionAuthHint(undefined)).toBeUndefined();
+});
 
 test("reads participants from the room info response envelope", async () => {
   const originalFetch = globalThis.fetch;
