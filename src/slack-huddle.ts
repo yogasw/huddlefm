@@ -1,4 +1,9 @@
 import { logger } from "./logger.ts";
+import {
+  retryTransient,
+  TransientNetworkError,
+  type RetryOptions,
+} from "./network-retry.ts";
 import type { DuckingMode } from "./store.ts";
 import type { DuckTuning } from "./ducking.ts";
 
@@ -155,19 +160,58 @@ function chimeMeeting(value: unknown, name: string) {
   return meeting;
 }
 
-async function authTest(workspaceUrl: string, token: string, cookie?: string) {
+export async function authTest(
+  workspaceUrl: string,
+  token: string,
+  cookie?: string,
+) {
   const response = await fetch(new URL("/api/auth.test", workspaceUrl), {
     method: "POST",
     headers: cookie ? { cookie: `d=${cookie}` } : undefined,
     body: new URLSearchParams({ token }),
+    signal: AbortSignal.timeout(15_000),
   });
-  const result = (await response.json()) as {
+  // Slack answers a bad token with `ok: false`; an outage, or something on
+  // the way that is not Slack yet, answers with an error status or a page.
+  if (response.status === 429 || response.status >= 500)
+    throw new TransientNetworkError(
+      `auth.test answered HTTP ${response.status}`,
+    );
+  let result: {
     ok?: boolean;
     error?: string;
     user_id?: string;
     team_id?: string;
   };
+  try {
+    result = (await response.json()) as typeof result;
+  } catch (error) {
+    // A page in place of Slack's answer is something on the way, such as a
+    // captive portal, unless the request itself was wrong.
+    const message = `auth.test answered HTTP ${response.status} without JSON`;
+    if (response.status >= 400) throw new Error(message, { cause: error });
+    throw new TransientNetworkError(message, { cause: error });
+  }
   return { ...result, status: response.status };
+}
+
+/**
+ * What to do about a browser session Slack refused, added to the error so the
+ * startup log says it rather than only Slack's code.
+ */
+export function sessionAuthHint(error: string | undefined) {
+  if (error === "dbsc_cookie_invalid")
+    return (
+      "the d cookie is bound to the browser's device (Device Bound Session " +
+      "Credentials), so it only works on that machine; copy SLACK_XOXC and " +
+      "SLACK_XOXD from a browser without it, such as Firefox"
+    );
+  if (error === "invalid_auth")
+    return (
+      "SLACK_XOXC and SLACK_XOXD must come from the same signed-in browser " +
+      "session, with the d cookie still URL-encoded"
+    );
+  return undefined;
 }
 
 export function normalizeJoinResponse(raw: unknown): JoinedHuddle {
@@ -323,8 +367,13 @@ export class SlackHuddleAdapter {
       this.config.xoxc,
       this.config.xoxd,
     );
-    if (!auth.ok || !auth.team_id)
-      throw new Error(`Selfbot auth failed: ${auth.error ?? auth.status}`);
+    if (!auth.ok || !auth.team_id) {
+      const hint = sessionAuthHint(auth.error);
+      throw new Error(
+        `Selfbot auth failed: ${auth.error ?? auth.status}` +
+          (hint ? ` (${hint})` : ""),
+      );
+    }
 
     const url = this.reconnectUrl
       ? new URL(this.reconnectUrl)
@@ -901,26 +950,46 @@ export function huddleHasParticipant(room: ActiveHuddleRoom, userId: string) {
   return !room.participantIds.length || room.participantIds.includes(userId);
 }
 
-export async function verifySlackIdentity(config: {
-  workspaceUrl: string;
-  xoxp?: string;
-  xoxc: string;
-  xoxd: string;
-}) {
+export async function verifySlackIdentity(
+  config: {
+    workspaceUrl: string;
+    xoxp?: string;
+    xoxc: string;
+    xoxd: string;
+  },
+  retry?: RetryOptions,
+) {
   log.info(
     { event: "identity_verification_started" },
     "Verifying Slack credentials",
   );
   const auth = async (token: string, cookie?: string) => {
     const result = await authTest(config.workspaceUrl, token, cookie);
-    if (!result.ok || !result.user_id)
-      throw new Error(`auth.test failed: ${result.error ?? result.status}`);
+    if (!result.ok || !result.user_id) {
+      const hint = cookie ? sessionAuthHint(result.error) : undefined;
+      throw new Error(
+        `auth.test failed: ${result.error ?? result.status}` +
+          (hint ? ` (${hint})` : ""),
+      );
+    }
     return result.user_id;
   };
 
+  // Started before the network is up, as after a power cut, this waits for
+  // it; a token Slack rejects still fails at once.
   const [appUserId, huddleUserId] = await Promise.all([
-    config.xoxp ? auth(config.xoxp) : undefined,
-    auth(config.xoxc, config.xoxd),
+    config.xoxp
+      ? retryTransient(
+          "verify_slack_app_token",
+          () => auth(config.xoxp!),
+          retry,
+        )
+      : undefined,
+    retryTransient(
+      "verify_slack_huddle_token",
+      () => auth(config.xoxc, config.xoxd),
+      retry,
+    ),
   ]);
   if (appUserId && appUserId !== huddleUserId)
     throw new Error(

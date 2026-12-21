@@ -71,6 +71,19 @@ process.on("uncaughtExceptionMonitor", (err) => {
   log.fatal({ event: "uncaught_exception", err }, "Uncaught exception");
   flushLogs();
 });
+/**
+ * Ends the process with a fatal `startup_failed` log naming the step, rather
+ * than as an uncaught exception, when a startup step fails for good.
+ */
+async function startupStep<T>(step: string, work: Promise<T>): Promise<T> {
+  try {
+    return await work;
+  } catch (err) {
+    log.fatal({ event: "startup_failed", step, err }, "Startup failed");
+    flushLogs();
+    process.exit(1);
+  }
+}
 const startupAt = Date.now();
 log.info(
   { event: "startup_started", bunVersion: Bun.version },
@@ -2004,11 +2017,14 @@ slackApp.onAction = async (interaction) => {
         : (coordinatorFor(interaction)?.action(interaction) ??
           endedBeforeConfirming(interaction));
 };
-[botUserId] = await Promise.all([
-  verifySlackIdentity(config),
-  catalog.initialize(),
-  slackApp.start(),
-]);
+[botUserId] = await startupStep(
+  "connect",
+  Promise.all([
+    verifySlackIdentity(config),
+    catalog.initialize(),
+    slackApp.start(),
+  ]),
+);
 mentionUserId = (await slackApp.botUserId()) ?? botUserId;
 // The player's custom emoji the workspace lacks show as standard ones.
 await slackApp
